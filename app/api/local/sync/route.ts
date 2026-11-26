@@ -20,9 +20,10 @@ const syncSchema = z.object({
   afterSeq: z.number().int().min(0),
 });
 
-// Legit clients heartbeat every 2s (~30/min); several tabs on one IP share
-// the limit, so it is generous but still bounds per-instance DB load.
-const SYNC_LIMIT = 300;
+// Legit clients heartbeat every 1s (~60/min); several tabs on one IP share
+// the limit, so it is sized for ~8 devices but still bounds per-instance DB
+// load.
+const SYNC_LIMIT = 600;
 const SYNC_WINDOW_MS = 60 * 1000;
 
 /**

@@ -94,10 +94,10 @@ Copy `.env.example` to `.env.local`:
 ### klyp Local — same-Wi-Fi, zero cloud
 
 - **Rooms by network.** Devices are grouped by a SHA-256 hash of their public IP (`lib/local.ts`), so only devices behind the same router ever see each other. Raw IPs are never stored.
-- **Presence.** Joining at `/local` registers a device row with a random device token; each browser polls `POST /api/local/sync` every 2 s, which doubles as the heartbeat, peer list, and signal drain in one round trip. Devices vanish after 20 s without a heartbeat.
+- **Presence.** Opening `/local` joins automatically with a generated (or remembered) device name — there is no name form. Each browser polls `POST /api/local/sync` every second, which doubles as the heartbeat, peer list, and signal drain in one round trip. Devices vanish after 20 s without a heartbeat.
 - **Signaling.** WebRTC offers/answers (with ICE candidates inlined — no trickle) flow through `POST /api/local/signal` as ≤64 KB JSON payloads queued per device in `local_signals`, drained and deleted atomically on the next poll.
 - **The transfer itself is peer-to-peer.** File bytes are chunked (16 KB) over an `RTCDataChannel` with buffered-amount flow control — the server only ever sees signaling metadata. The receiver reassembles the blob and saves it locally.
-- **Consent.** Every incoming transfer shows an accept/decline prompt; a busy receiver answers `busy` automatically.
+- **Consent.** The first transfer from a device shows an accept/decline prompt; accepting remembers that device's fingerprint in `localStorage`, so later transfers from it start without a prompt. A busy receiver answers `busy` automatically.
 
 ## Security
 

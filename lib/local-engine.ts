@@ -50,10 +50,18 @@ export type TransferReceipt = {
   fileSize: number;
   direction: "send" | "receive";
   peerName: string | null;
+  /** Owning peer — the UI shows the receipt inside that device's space card. */
+  peerId: string | null;
 };
+
+/** A device this browser has already accepted files from (auto-accept list). */
+export type TrustedPeer = { key: string; name: string };
 
 export type LocalEngineState = {
   status: "offline" | "joining" | "online" | "rejoining" | "error";
+  /** True while the silent auto-rejoin (remembered name) is in flight — lets
+   *  the UI word the joining screen as rejoining, not as a first join. */
+  rejoining: boolean;
   selfId: string | null;
   selfName: string | null;
   peers: LocalPeer[];
@@ -65,10 +73,20 @@ export type LocalEngineState = {
   receipt: TransferReceipt | null;
   refreshing: boolean;
   lastEvent: string | null;
+  /** Devices whose transfers are accepted without a prompt. */
+  trusted: TrustedPeer[];
 };
 
 type SignalPayload =
-  | { kind: "offer"; sdp: RTCSessionDescriptionInit; meta: LocalFileMeta[]; senderName: string }
+  | {
+      kind: "offer";
+      sdp: RTCSessionDescriptionInit;
+      meta: LocalFileMeta[];
+      senderName: string;
+      /** Stable per-browser fingerprint — lets a receiver recognize a device
+       *  it has accepted from before, even though device ids change on rejoin. */
+      senderKey?: string;
+    }
   | { kind: "answer"; sdp: RTCSessionDescriptionInit }
   | { kind: "accept" }
   | { kind: "decline" }
@@ -89,6 +107,11 @@ const PROGRESS_PAINT_MS = 80;
 const POST_DONE_GUARD_MS = 100;
 /** How long a finished-transfer receipt stays on screen. */
 const RECEIPT_VISIBLE_MS = 6000;
+/** Stable per-browser identity, shared in offers so trust survives a rejoin. */
+const DEVICE_KEY_STORAGE_KEY = "klyp-local-device-key";
+/** Devices this browser auto-accepts from (bounded, newest last). */
+const TRUSTED_PEERS_STORAGE_KEY = "klyp-local-trusted-peers";
+const TRUSTED_PEERS_MAX = 50;
 
 function randomId(): string {
   return crypto.randomUUID();
@@ -103,6 +126,8 @@ export class LocalTransferEngine {
   private afterSeq = 0;
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private leaveBeaconWired = false;
+  /** Cached stable fingerprint; resolved lazily so SSR never touches storage. */
+  private deviceKeyCache: string | null = null;
 
   // One pending send per target peer; receiving is independent of sending.
   private pendingByPeer = new Map<
@@ -137,6 +162,7 @@ export class LocalTransferEngine {
   private listeners = new Set<(state: LocalEngineState) => void>();
   private state: LocalEngineState = {
     status: "offline",
+    rejoining: false,
     selfId: null,
     selfName: null,
     peers: [],
@@ -146,6 +172,7 @@ export class LocalTransferEngine {
     receipt: null,
     refreshing: false,
     lastEvent: null,
+    trusted: [],
   };
   private receiptTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -164,6 +191,76 @@ export class LocalTransferEngine {
     this.setState({ lastEvent: message });
   }
 
+  // --- Trusted devices (auto-accept) ---------------------------------------
+
+  /**
+   * One random identity per browser, kept in localStorage so it survives a
+   * rejoin (device ids are minted fresh on every join). It is never rendered,
+   * so another device cannot copy it by renaming itself.
+   */
+  private deviceKey(): string {
+    if (this.deviceKeyCache) return this.deviceKeyCache;
+    let key: string | null = null;
+    try {
+      key = localStorage.getItem(DEVICE_KEY_STORAGE_KEY);
+    } catch {
+      key = null;
+    }
+    if (!key) {
+      key = randomId();
+      try {
+        localStorage.setItem(DEVICE_KEY_STORAGE_KEY, key);
+      } catch {
+        // Private mode may block storage; trust still works for this page.
+      }
+    }
+    this.deviceKeyCache = key;
+    return key;
+  }
+
+  /** Devices this browser has already accepted a transfer from. */
+  private loadTrusted(): TrustedPeer[] {
+    if (typeof window === "undefined") return [];
+    try {
+      const raw = window.localStorage.getItem(TRUSTED_PEERS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter(
+        (entry): entry is TrustedPeer =>
+          typeof (entry as TrustedPeer | null)?.key === "string" &&
+          typeof (entry as TrustedPeer | null)?.name === "string",
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  private saveTrusted(list: TrustedPeer[]): void {
+    const bounded = list.slice(-TRUSTED_PEERS_MAX);
+    try {
+      localStorage.setItem(TRUSTED_PEERS_STORAGE_KEY, JSON.stringify(bounded));
+    } catch {
+      // Storage unavailable: the in-memory list still drives this session.
+    }
+    this.setState({ trusted: bounded });
+  }
+
+  private isTrusted(key: string): boolean {
+    return this.loadTrusted().some((entry) => entry.key === key);
+  }
+
+  private rememberTrusted(key: string, name: string): void {
+    const rest = this.loadTrusted().filter((entry) => entry.key !== key);
+    this.saveTrusted([...rest, { key, name }]);
+  }
+
+  /** Forget a device by display name — the UI only knows names. */
+  forgetTrusted(name: string): void {
+    this.saveTrusted(this.loadTrusted().filter((entry) => entry.name !== name));
+    this.event(`No longer auto-accepting from “${name}”.`);
+  }
+
 /**
  * Show a finished-transfer receipt for a few seconds. Without this the UI
  * snapped from a full progress bar straight back to a small grey text line,
@@ -173,11 +270,13 @@ export class LocalTransferEngine {
   private showReceipt(receipt: TransferReceipt): void {
     if (this.receiptTimer) clearTimeout(this.receiptTimer);
     // Drop the card for the peer whose transfer just finished.
-    const finishedPeerId = receipt.peerName
-      ? [...this.progressByPeer.entries()].find(
-          ([, p]) => p.peerName === receipt.peerName,
-        )?.[0] ?? null
-      : null;
+    const finishedPeerId =
+      receipt.peerId ??
+      (receipt.peerName
+        ? [...this.progressByPeer.entries()].find(
+            ([, p]) => p.peerName === receipt.peerName,
+          )?.[0] ?? null
+        : null);
     if (finishedPeerId) this.setPeerProgress(finishedPeerId, null);
     this.dropActiveFinished();
     this.setState({ receipt });
@@ -233,11 +332,11 @@ export class LocalTransferEngine {
 
   // --- Room membership -----------------------------------------------------
 
-  async join(name: string): Promise<void> {
+  async join(name: string, opts?: { rejoining?: boolean }): Promise<void> {
     const trimmed = name.trim().slice(0, LOCAL_DEVICE_NAME_MAX);
     if (!trimmed) throw new Error("Enter a device name first.");
 
-    this.setState({ status: "joining" });
+    this.setState({ status: "joining", rejoining: opts?.rejoining ?? false });
     try {
       const res = await fetch("/api/local/join", {
         method: "POST",
@@ -254,13 +353,26 @@ export class LocalTransferEngine {
       this.selfName = trimmed;
       sessionStorage.setItem("klyp-local-creds", JSON.stringify(creds));
       sessionStorage.setItem("klyp-local-name", trimmed);
+      // Remember the name for this browser/IP pair, so joining asks for it
+      // only the very first time — later visits join silently.
+      try {
+        localStorage.setItem("klyp-local-name", trimmed);
+      } catch {
+        // Private mode may block storage; that only costs the convenience.
+      }
 
-      this.setState({ status: "online", selfId: creds.deviceId, selfName: trimmed });
+      this.setState({
+        status: "online",
+        selfId: creds.deviceId,
+        selfName: trimmed,
+        rejoining: false,
+        trusted: this.loadTrusted(),
+      });
       this.wireLeaveBeacon();
       this.startSync();
       this.event(`You joined as “${trimmed}”.`);
     } catch (err) {
-      this.setState({ status: "error" });
+      this.setState({ status: "error", rejoining: false });
       throw err;
     }
   }
@@ -279,7 +391,12 @@ export class LocalTransferEngine {
 
       const ok = await this.syncOnce();
       if (ok) {
-        this.setState({ status: "online", selfId: creds.deviceId, selfName: name });
+        this.setState({
+          status: "online",
+          selfId: creds.deviceId,
+          selfName: name,
+          trusted: this.loadTrusted(),
+        });
         this.wireLeaveBeacon();
         this.startSync();
         this.event(`You are visible as “${name}”.`);
@@ -364,7 +481,7 @@ export class LocalTransferEngine {
         this.setState({ status: "rejoining" });
         const raw = sessionStorage.getItem("klyp-local-name");
         if (raw) {
-          await this.join(raw);
+          await this.join(raw, { rejoining: true });
           return true;
         }
         return false;
@@ -405,12 +522,25 @@ export class LocalTransferEngine {
           await this.sendSignal(from, { kind: "busy" });
           return;
         }
+        // AirDrop-style fast path: a device this browser has already accepted
+        // from skips the prompt entirely.
+        if (payload.senderKey && payload.senderName && this.isTrusted(payload.senderKey)) {
+          this.event(`Auto-accepted from “${payload.senderName}”.`);
+          await this.answerOffer(from, payload.sdp, payload.meta);
+          return;
+        }
         this.setState({
           incomingRequest: {
             peerId: from,
             peerName: payload.senderName,
             files: payload.meta,
-            accept: () => void this.answerOffer(from, payload.sdp, payload.meta),
+            accept: () => {
+              // Accepting is what grants the fast path next time.
+              if (payload.senderKey) {
+                this.rememberTrusted(payload.senderKey, payload.senderName);
+              }
+              void this.answerOffer(from, payload.sdp, payload.meta);
+            },
             decline: () => {
               // Dismiss the prompt right away — accept cleared it via
               // answerOffer but decline didn't, so Decline read as broken.
@@ -498,6 +628,7 @@ export class LocalTransferEngine {
       sdp: { type: pc.localDescription!.type, sdp: pc.localDescription!.sdp },
       meta: metas,
       senderName: this.selfName ?? "A device",
+      senderKey: this.deviceKey(),
     });
     this.event(
       files.length > 1
@@ -706,6 +837,7 @@ export class LocalTransferEngine {
       fileSize: totalBytes,
       direction: "send",
       peerName: this.peerName(peerId),
+      peerId,
     });
     this.cleanupPeer(peerId);
   }
@@ -855,6 +987,7 @@ export class LocalTransferEngine {
       fileSize: entry.files.reduce((sum, f) => sum + f.fileSize, 0),
       direction: "receive",
       peerName: this.peerName(from),
+      peerId: from,
     });
     this.cleanupPeer(from);
   }
@@ -911,6 +1044,7 @@ export class LocalTransferEngine {
       fileSize: meta.fileSize,
       direction: "receive",
       peerName: this.peerName(from),
+      peerId: from,
     });
     this.cleanupPeer(from);
   }

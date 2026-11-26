@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { formatBytes } from "@/lib/format";
 import { localEngine, type LocalEngineState, type LocalPeer, type TransferProgress } from "@/lib/local-engine";
-import { LOCAL_DEVICE_NAME_MAX } from "@/lib/limits";
 
 /**
  * klyp Local — same-Wi-Fi peer-to-peer transfers. Presence and the WebRTC
@@ -54,7 +53,7 @@ function suggestedName(): string {
   return `${adjective} ${os}`.slice(0, 24);
 }
 
-/** Stable pseudo-random position for a device's blip on the radar scope. */
+/** Stable pseudo-random position for a device's blip on the nearby map. */
 function blipTransform(id: string): { left: string; top: string } {
   let hash = 0;
   for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
@@ -69,9 +68,17 @@ function blipTransform(id: string): { left: string; top: string } {
 export default function LocalPage() {
   const [state, setState] = useState<LocalEngineState | null>(null);
   const stateRef = useRef<LocalEngineState | null>(null);
-  const [name, setName] = useState("");
+  /** Used only when this browser has no remembered name — see below. */
+  const [fallbackName] = useState(() => {
+    try {
+      return localStorage.getItem("klyp-local-name") ?? suggestedName();
+    } catch {
+      return suggestedName();
+    }
+  });
   const [error, setError] = useState<string | null>(null);
-  const [joining, setJoining] = useState(false);
+  /** Guards the one-shot auto-join against React's double-invoked effects. */
+  const autoJoinStarted = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   /** null = single-target picker │ "ONE:<peerId>" (one device) │ "ALL" (every device). */
   const sendTargetRef = useRef<string | null>(null);
@@ -81,18 +88,14 @@ export default function LocalPage() {
   const [dropPeerId, setDropPeerId] = useState<string | null>(null);
   /** Send whose offer is pending acceptance — gets a Cancel chip, no card. */
   const [waitingPeer, setWaitingPeer] = useState<string | null>(null);
+  /** Open device spaces — one card per device the user selected. */
+  const [spaces, setSpaces] = useState<string[]>([]);
+  /** The nearby-devices graph stays hidden; it only opens from the
+      "Connect another device" button and collapses when a device connects. */
+  const [showDevices, setShowDevices] = useState(false);
   /** Ticking clock so transfer rate/ETA stay live between chunk events. */
   const [now, setNow] = useState(0);
   const dragDepth = useRef(0);
-  const [suggestions] = useState<string[]>(() => {
-    const out: string[] = [];
-    for (let i = 0; i < 8 && out.length < 3; i++) {
-      const s = suggestedName();
-      if (s && !out.includes(s)) out.push(s);
-    }
-    return out;
-  });
-  const suggested = suggestions[0] ?? "";
 
   useEffect(() => {
     const unsubscribe = localEngine.subscribe((next) => {
@@ -102,9 +105,39 @@ export default function LocalPage() {
       setWaitingPeer((cur) =>
         cur && next.progresses.some((p) => p.peerId === cur) ? cur : null,
       );
+      // Incoming transfers open a space card even if this device was never
+      // selected — the receiver's story needs somewhere to live.
+      setSpaces((cur) => {
+        const missing = next.progresses
+          .filter((p) => p.direction === "receive" && p.peerId)
+          .map((p) => p.peerId as string)
+          .filter((id) => !cur.includes(id));
+        return missing.length > 0 ? [...cur, ...missing] : cur;
+      });
     });
-    // Try to silently resume a previous session (e.g. after reload).
-    void localEngine.resume();
+    // AirDrop-style entry: there is no name form. Resume a live session if one
+    // exists; otherwise join silently with the remembered name — or the
+    // generated one, which join() persists for next time. The user is never
+    // asked anything.
+    void (async () => {
+      if (autoJoinStarted.current) return;
+      autoJoinStarted.current = true;
+      const resumed = await localEngine.resume();
+      if (resumed) return;
+      let remembered = false;
+      try {
+        remembered = localStorage.getItem("klyp-local-name") !== null;
+      } catch {
+        remembered = false;
+      }
+      try {
+        await localEngine.join(fallbackName, { rejoining: remembered });
+      } catch (err: unknown) {
+        setError(
+          err instanceof Error ? err.message : "Could not join the nearby room.",
+        );
+      }
+    })();
     // Debug/test hook: drive a transfer without the native file picker.
     const globalWindow = window as unknown as {
       __klypLocal?: {
@@ -127,7 +160,7 @@ export default function LocalPage() {
     return () => {
       unsubscribe();
     };
-  }, []);
+  }, [fallbackName]);
 
   // Rate and ETA need a clock tick between chunk events to stay honest. The
   // first tick lands 500ms in; until then the rate reads as an em dash.
@@ -138,38 +171,35 @@ export default function LocalPage() {
     return () => clearInterval(timer);
   }, [hasProgress]);
 
-  const handleJoin = useCallback(async () => {
+  const retryJoin = useCallback(async () => {
     setError(null);
-    setJoining(true);
     try {
-      await localEngine.join(name || suggestedName());
+      await localEngine.join(fallbackName, { rejoining: true });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not join.");
-    } finally {
-      setJoining(false);
+      setError(err instanceof Error ? err.message : "Could not join the nearby room.");
     }
-  }, [name]);
+  }, [fallbackName]);
 
-  const openPickerFor = useCallback((peerId: string | null) => {
-    sendTargetRef.current = peerId === null ? "ALL" : `ONE:${peerId}`;
+  const openPickerFor = useCallback((peerId: string) => {
+    sendTargetRef.current = `ONE:${peerId}`;
     fileInputRef.current?.click();
+  }, []);
+
+  /** Selecting a device opens (or focuses) its own transfer space card;
+      the nearby-graph section collapses as soon as a device connects. */
+  const openSpace = useCallback((peerId: string) => {
+    setSpaces((cur) => (cur.includes(peerId) ? cur : [...cur, peerId]));
+    setShowDevices(false);
+  }, []);
+
+  /** "Connect another device" reveals the nearby-devices graph to pick from. */
+  const openDevices = useCallback(() => {
+    setShowDevices(true);
   }, []);
 
   const sendFilesToTarget = useCallback(
     (target: string | null, files: File[]) => {
       if (!target || files.length === 0) return;
-      const current = stateRef.current;
-      if (!current) return;
-      if (target === "ALL") {
-        // Sequential fan-out: show the waiting chip for the first target.
-        setWaitingPeer(current.peers[0]?.id ?? null);
-        void localEngine
-          .sendToAll(current.peers.map((p) => p.id), files[0], files.slice(1))
-          .catch((err: unknown) =>
-            setError(err instanceof Error ? err.message : "Could not start the transfer."),
-          );
-        return;
-      }
       const peerId = target.startsWith("ONE:") ? target.slice(4) : null;
       if (!peerId) return;
       setWaitingPeer(peerId);
@@ -213,6 +243,16 @@ export default function LocalPage() {
 
   if (state === null) return null;
 
+  if (state.status === "joining") {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center px-4 py-16">
+        <p className="font-display accent-text text-lg font-semibold">
+          {state.rejoining ? "Rejoining the room…" : "Looking for nearby devices…"}
+        </p>
+      </div>
+    );
+  }
+
   if (state.status === "offline" || state.status === "error") {
     return (
       <div className="flex flex-1 flex-col items-center justify-center px-4 py-16">
@@ -223,69 +263,36 @@ export default function LocalPage() {
             <span className="accent-text">Same Wi-Fi, zero cloud.</span>
           </h1>
           <p className="mx-auto mt-4 max-w-sm text-center text-sm text-slate-400">
-            Devices on the same Wi-Fi see each other here. Pick one or more, choose files, and they
-            travel straight between the devices — nothing is uploaded anywhere.
+            This page joins your Wi-Fi room automatically — no account, no setup. Devices that
+            share your network show up here, and files travel straight between them.
           </p>
 
-          <div className="glass-strong-tinted mt-10 rounded-3xl p-6 sm:p-8">
-            <div className="flex items-baseline justify-between">
-              <label
-                htmlFor="device-name"
-                className="text-xs font-semibold uppercase tracking-[0.14em] text-slate-300"
-              >
-                Name this device
-              </label>
-              <span className="text-xs tabular-nums text-slate-500">
-                {name.length}/{LOCAL_DEVICE_NAME_MAX}
-              </span>
-            </div>
-            <p className="mt-1.5 text-xs text-slate-500">
-              Nearby devices will see this name. You can change it anytime.
-            </p>
-
-            <input
-              id="device-name"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !joining) void handleJoin();
-              }}
-              maxLength={LOCAL_DEVICE_NAME_MAX}
-              placeholder={suggested}
-              className="mt-4 w-full rounded-2xl border border-white/15 bg-white/[0.06] px-4 py-3.5 text-base text-slate-100 outline-none transition-colors placeholder:text-slate-500 hover:border-white/30 focus:border-cyan-300/60 focus:bg-white/10 focus:shadow-[0_0_28px_rgba(103,232,249,0.15)]"
-            />
-
-            <div className="mt-3 flex flex-wrap gap-2">
-              {suggestions.map((s) => (
+          <div className="glass-strong-tinted mt-10 rounded-3xl p-6 text-center sm:p-8">
+            {state.status === "error" ? (
+              <>
+                <p className="text-sm font-semibold text-red-300">
+                  Couldn&apos;t reach the nearby-device room
+                </p>
+                <p className="mt-1.5 text-xs text-slate-500">
+                  {error ?? "Check that this device is online and try again."}
+                </p>
                 <button
-                  key={s}
                   type="button"
-                  onClick={() => setName(s)}
-                  className="rounded-full border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-cyan-300/40 hover:bg-cyan-300/10 hover:text-cyan-200"
+                  onClick={() => void retryJoin()}
+                  className="mt-6 flex h-12 w-full items-center justify-center rounded-full bg-white text-sm font-semibold text-slate-950 shadow-[0_0_28px_rgba(165,180,252,0.35)] transition-shadow hover:shadow-[0_0_40px_rgba(165,180,252,0.55)]"
                 >
-                  {s}
+                  Try again
                 </button>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => void handleJoin()}
-              disabled={joining}
-              className="mt-6 flex h-12 w-full items-center justify-center rounded-full bg-white text-sm font-semibold text-slate-950 shadow-[0_0_28px_rgba(165,180,252,0.35)] transition-shadow hover:shadow-[0_0_40px_rgba(165,180,252,0.55)] disabled:opacity-50"
-            >
-              {joining ? "Joining…" : "Join the room"}
-            </button>
-
-            {error && (
-              <p className="mt-4 rounded-xl border border-red-400/30 bg-red-500/10 px-4 py-3 text-sm text-red-300">
-                {error}
-              </p>
+              </>
+            ) : (
+              <>
+                <p className="text-sm font-semibold">Looking for nearby devices…</p>
+                <p className="mt-1.5 text-xs text-slate-500">
+                  You&apos;ll join as <span className="text-slate-300">{fallbackName}</span> — no
+                  need to name this device.
+                </p>
+              </>
             )}
-
-            <p className="mt-6 text-center text-xs text-slate-500">
-              Open this page on every device that shares your Wi-Fi.
-            </p>
           </div>
         </div>
       </div>
@@ -295,16 +302,12 @@ export default function LocalPage() {
   const incoming = state.incomingRequest;
   const progresses = state.progresses ?? [];
   const busy = progresses.length > 0;
-  const etaOf = (p: TransferProgress) => formatEta(p);
 
   /** Receivers stay clickable; only peers already in a transfer are locked. */
-  const sendDisabledFor = (peerId: string | "ALL"): boolean =>
+  const sendDisabledFor = (peerId: string): boolean =>
     incoming !== null ||
     waitingPeer !== null ||
-    (peerId === "ALL"
-      ? // room-wide fan-out cannot touch any busy receiver
-        state.peers.length === 0 || state.peers.length === progresses.length
-      : progresses.some((p) => p.peerId === peerId));
+    progresses.some((p) => p.peerId === peerId);
 
   /** Renders one device blip row (list) with the connecting state. */
   const renderPeerRow = (peer: LocalPeer) => {
@@ -315,6 +318,7 @@ export default function LocalPage() {
     return (
       <li
         key={peer.id}
+        onClick={() => openSpace(peer.id)}
         onDragOver={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -333,14 +337,17 @@ export default function LocalPage() {
           for (let i = 0; i < files.length && list.length < 10; i++) {
             const picked = files.item(i);
             if (picked) list.push(picked);
+          }          if (list.length > 0) {
+            openSpace(peer.id);
+            sendFile(peer.id, list[0], list.slice(1));
           }
-          if (list.length > 0) sendFile(peer.id, list[0], list.slice(1));
         }}
-        className={`glass flex items-center justify-between rounded-xl px-4 py-3 transition-all ${
+        className={`glass flex cursor-pointer items-center justify-between rounded-xl px-4 py-3 transition-all ${
           dropPeerId === peer.id
             ? "border border-cyan-300/70 bg-cyan-300/10 shadow-[0_0_36px_rgba(103,232,249,0.25)]"
             : ""
-        } ${connecting ? "ring-1 ring-cyan-300/50" : ""}`}
+        } ${connecting ? "ring-1 ring-cyan-300/50" : ""}`
+      }
       >
         <span className="flex min-w-0 items-center gap-3">
           <span className="relative flex h-2.5 w-2.5 shrink-0">
@@ -365,11 +372,11 @@ export default function LocalPage() {
         </span>
         <button
           type="button"
-          onClick={() => openPickerFor(peer.id)}
+          onClick={() => openSpace(peer.id)}
           disabled={sendDisabledFor(peer.id)}
-          className="ml-4 shrink-0 rounded-full bg-white/10 px-3.5 py-1.5 text-xs font-semibold text-slate-100 transition-colors hover:bg-white/20 disabled:opacity-40"
+          className="relative z-10 ml-4 shrink-0 rounded-full bg-white/10 px-3.5 py-1.5 text-xs font-semibold text-slate-100 transition-colors hover:bg-white/20 disabled:opacity-40"
         >
-          Send
+          Connect
         </button>
       </li>
     );
@@ -377,11 +384,15 @@ export default function LocalPage() {
 
   return (
     <div className="flex flex-1 flex-col items-center justify-center px-4 py-16">
-      <div className="w-full max-w-md">
+      <div
+        className={`w-full ${
+          spaces.length >= 2 || showDevices ? "max-w-4xl" : "max-w-md"
+        }`}
+      >
         <h1 className="font-display text-center text-3xl font-extrabold tracking-tight sm:text-4xl">
           Nearby devices.
           <br />
-          <span className="accent-text">Tap one to send.</span>
+          <span className="accent-text">Tap one to connect.</span>
         </h1>
         <p className="mx-auto mt-4 max-w-sm text-center text-sm text-slate-400">
           You are visible as{" "}
@@ -389,8 +400,9 @@ export default function LocalPage() {
           device-to-device over your Wi-Fi and never touch the cloud.
         </p>
 
+        {showDevices && (
         <div
-          className={`glass-strong-tinted mt-10 rounded-3xl p-6 transition-shadow sm:p-8 ${
+          className={`glass-strong-tinted mx-auto mt-10 rounded-3xl p-6 transition-shadow sm:p-8 ${
             dragOver && state.peers.length > 0
               ? "shadow-[0_0_48px_rgba(103,232,249,0.28)] ring-1 ring-cyan-300/60"
               : ""
@@ -467,11 +479,12 @@ export default function LocalPage() {
             </div>
           ) : (
             <>
-              {/* Radar scope: this device at the center, nearby devices as */}
-              {/* tappable blips whose position is stable per device id. */}
+              {/* Devices first appear on the map: this device at the center,
+                  nearby devices as blips whose position is stable per id and
+                  pulse amber while that device is being connected. */}
               <div
                 className="relative mx-auto h-56 w-56 overflow-hidden rounded-full border border-white/10 bg-white/[0.03]"
-                aria-label="Nearby devices radar"
+                aria-label="Nearby devices map"
               >
                 <div className="radar-ring" />
                 <div className="radar-ring" style={{ animationDelay: "-1.4s" }} />
@@ -487,24 +500,25 @@ export default function LocalPage() {
                     progresses.some((p) => p.peerId === peer.id) ||
                     incoming?.peerId === peer.id;
                   const pos = blipTransform(peer.id);
+                  const spaced = spaces.includes(peer.id);
                   return (
                     <button
                       key={peer.id}
                       type="button"
-                      onClick={() => openPickerFor(peer.id)}
-                      title={`Send to ${peer.name}`}
+                      onClick={() => openSpace(peer.id)}
+                      title={spaced ? `${peer.name} — space open` : `Connect to ${peer.name}`}
                       disabled={sendDisabledFor(peer.id)}
                       className="group absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center focus:outline-none disabled:opacity-50"
                       style={pos}
                     >
                       <span
                         className={`relative flex h-3 w-3 items-center justify-center rounded-full transition-colors ${
-                          connecting ? "bg-amber-300" : "bg-emerald-400"
+                          connecting ? "bg-amber-300" : spaced ? "bg-cyan-300" : "bg-emerald-400"
                         }`}
                       >
                         <span
                           className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${
-                            connecting ? "bg-amber-300" : "bg-emerald-400"
+                            connecting ? "bg-amber-300" : spaced ? "bg-cyan-300" : "bg-emerald-400"
                           }`}
                         />
                       </span>
@@ -512,7 +526,9 @@ export default function LocalPage() {
                         className={`mt-1 max-w-[84px] truncate rounded-full px-1.5 text-[10px] font-medium transition-colors ${
                           connecting
                             ? "bg-amber-300/15 text-amber-200"
-                            : "bg-slate-950/60 text-slate-300 group-hover:text-cyan-200"
+                            : spaced
+                              ? "bg-cyan-300/15 text-cyan-200"
+                              : "bg-slate-950/60 text-slate-300 group-hover:text-cyan-200"
                         }`}
                       >
                         {peer.name}
@@ -521,36 +537,14 @@ export default function LocalPage() {
                   );
                 })}
               </div>
-              <p className="mt-3 text-center text-xs text-slate-500">
+              <p className="mb-3 text-center text-xs text-slate-500">
                 {state.peers.length === 1
-                  ? "1 device in range — tap a blip or a row below to send."
-                  : `${state.peers.length} devices in range — tap a blip or a row below to send.`}
+                  ? "1 device in range — tap a blip or a row to connect."
+                  : `${state.peers.length} devices in range — tap a blip or a row to connect.`}
               </p>
 
-              <ul className="mt-4 space-y-2">{state.peers.map(renderPeerRow)}</ul>
+              <ul className="space-y-2">{state.peers.map(renderPeerRow)}</ul>
 
-              {state.peers.length > 1 && (
-                <button
-                  type="button"
-                  onClick={() => openPickerFor(null)}
-                  disabled={sendDisabledFor("ALL")}
-                  className="mt-3 flex h-10 w-full items-center justify-center gap-2 rounded-full bg-white/10 px-4 text-xs font-semibold text-slate-100 transition-colors hover:bg-white/20 disabled:opacity-40"
-                >
-                  <svg
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden
-                    className="h-4 w-4 text-cyan-300"
-                  >
-                    <path d="M12 19V5m0 0-6 6m6-6 6 6" />
-                  </svg>
-                  Send to all {state.peers.length} devices
-                </button>
-              )}
             </>
           )}
 
@@ -561,44 +555,92 @@ export default function LocalPage() {
                 : "Release on a device to send the file."}
             </p>
           )}
+        </div>
+        )}
 
-          {/* Offer awaiting acceptance: a chip with cancel, since the offer
-              phase has no progress card yet but still holds that peer. */}
-          {waitingPeer && !progresses.some((p) => p.peerId === waitingPeer) && (
-            <div className="rise-in mt-5 flex items-center justify-between gap-3 rounded-2xl border border-amber-300/20 bg-amber-300/[0.06] px-4 py-3">
-              <span className="flex min-w-0 items-center gap-2 text-xs text-amber-200">
-                <span className="relative flex h-2 w-2 shrink-0">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-300 opacity-70" />
-                  <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-300" />
-                </span>
-                <span className="truncate">
-                  Waiting for
-                  <span className="font-medium text-amber-100">
-                    {state.peers.find((p) => p.id === waitingPeer)?.name ?? "device"}
-                  </span>
-                  to accept…
-                </span>
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  if (waitingPeer) localEngine.cancelSend(waitingPeer);
-                  setWaitingPeer(null);
-                }}
-                className="shrink-0 rounded-full border border-amber-300/30 px-3 py-1 text-[11px] font-semibold text-amber-200 transition-colors hover:bg-amber-300/10"
-              >
-                Cancel
-              </button>
-            </div>
-          )}
-
-          {progresses.map((p) => {
-            const pPct =
-              p.fileSize > 0 ? Math.min(100, Math.round((p.sentBytes / p.fileSize) * 100)) : 0;
+        {/* Connected devices become standalone cards — one per user, laid
+            side by side like the playing-card reference and equal in size.
+            Files can be dropped straight onto a device's card. */}
+        {spaces.length > 0 && (
+          <div
+            className={`mt-5 grid items-stretch gap-4 ${
+              spaces.length === 1 ? "" : "sm:grid-cols-2 lg:grid-cols-3"
+            }`}
+          >
+            {spaces.map((spaceId) => {
+            const spacePeer = state.peers.find((p) => p.id === spaceId);
+            if (!spacePeer) return null;
+            const spaceProgress = progresses.filter((p) => p.peerId === spaceId);
+            const spaceWaiting = waitingPeer === spaceId && spaceProgress.length === 0;
+            const connecting =
+              (state.activeSendPeers ?? []).includes(spaceId) ||
+              spaceProgress.length > 0 ||
+              incoming?.peerId === spaceId;
+            const spaceReceipt = state.receipt?.peerId === spaceId ? state.receipt : null;
+            const spaceTrusted = (state.trusted ?? []).some(
+              (t) => t.name === spacePeer.name,
+            );
             return (
-              <div key={p.peerId ?? p.fileName} className="rise-in mt-5 rounded-2xl border border-white/10 bg-white/[0.04] p-4">
-                <div className="flex items-center justify-between gap-3 text-xs">
-                  <span className="flex min-w-0 items-center gap-1.5 text-slate-400">
+              <div
+                key={spaceId}
+                className={`glass-strong-tinted rise-in rounded-3xl p-6 transition-shadow ${
+                  dropPeerId === spaceId
+                    ? "shadow-[0_0_48px_rgba(103,232,249,0.28)] ring-1 ring-cyan-300/60"
+                    : ""
+                }`}
+                onDragEnter={() => {
+                  dragDepth.current += 1;
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDropPeerId(spaceId);
+                }}
+                onDragLeave={() => {
+                  dragDepth.current = Math.max(0, dragDepth.current - 1);
+                  if (dragDepth.current === 0) setDropPeerId(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  dragDepth.current = 0;
+                  setDropPeerId(null);
+                  const files = e.dataTransfer?.files;
+                  if (!files || files.length === 0) return;
+                  const list: File[] = [];
+                  for (let i = 0; i < files.length && list.length < 10; i++) {
+                    const picked = files.item(i);
+                    if (picked) list.push(picked);
+                  }
+                  if (list.length > 0) sendFile(spaceId, list[0], list.slice(1));
+                }}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <p className="text-xs font-semibold uppercase tracking-[0.14em] text-slate-500">
+                      Device space
+                    </p>
+                    {spaceTrusted && (
+                      <button
+                        type="button"
+                        onClick={() => localEngine.forgetTrusted(spacePeer.name)}
+                        title="Files from this device are accepted automatically. Click to forget it."
+                        className="shrink-0 rounded-full bg-emerald-400/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-300 transition-colors hover:bg-emerald-400/20"
+                      >
+                        Trusted
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSpaces((cur) => cur.filter((id) => id !== spaceId))}
+                    disabled={spaceProgress.length > 0 || spaceWaiting}
+                    aria-label="Close space"
+                    title={
+                      spaceProgress.length > 0 || spaceWaiting
+                        ? "Wait for the transfer to end before closing."
+                        : "Close this space"
+                    }
+                    className="shrink-0 rounded-full p-1.5 text-slate-500 transition-colors hover:bg-white/10 hover:text-slate-200 disabled:opacity-40 disabled:hover:border-transparent"
+                  >
                     <svg
                       viewBox="0 0 24 24"
                       fill="none"
@@ -607,133 +649,260 @@ export default function LocalPage() {
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       aria-hidden
-                      className={`h-3.5 w-3.5 shrink-0 ${
-                        p.direction === "send" ? "text-violet-300" : "text-cyan-300"
-                      }`}
+                      className="h-3.5 w-3.5"
                     >
-                      {p.direction === "send" ? (
-                        <path d="M12 19V5m0 0-6 6m6-6 6 6" />
-                      ) : (
-                        <path d="M12 5v14m0 0 6-6m-6 6-6-6" />
-                      )}
+                      <path d="M18 6 6 18" />
+                      <path d="m6 6 12 12" />
                     </svg>
-                    <span className="truncate">
-                      {p.direction === "send" ? "Sending to" : "Receiving from"}{" "}
-                      <span className="font-medium text-slate-200">{p.peerName ?? "device"}</span>
-                      {p.fileCount && p.fileCount > 1
-                        ? ` · file ${p.fileIndex}/${p.fileCount}`
-                        : ""}
-                    </span>
-                  </span>
-                  <span className="flex shrink-0 items-center gap-2">
-                    <span className="text-sm font-semibold tabular-nums text-cyan-300">
-                      {pPct}%
-                    </span>
-                    {p.direction === "send" && p.peerId && (
-                      <button
-                        type="button"
-                        onClick={() => localEngine.cancelSend(p.peerId!)}
-                        aria-label="Cancel transfer"
-                        className="rounded-full p-1.5 text-slate-500 transition-colors hover:bg-white/10 hover:text-red-300"
-                      >
-                        <svg
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden
-                          className="h-3.5 w-3.5"
-                        >
-                          <path d="M18 6 6 18" />
-                          <path d="m6 6 12 12" />
-                        </svg>
-                      </button>
-                    )}
-                  </span>
-                </div>
-                <p className="mt-1.5 truncate text-xs text-slate-500">“{p.fileName}”</p>
-
-                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-white/10">
-                  <div
-                    className="shimmer-bar relative h-full overflow-hidden rounded-full bg-gradient-to-r from-violet-400 via-indigo-400 to-cyan-300 shadow-[0_0_16px_rgba(165,180,252,0.55)] transition-[width] duration-200 ease-out"
-                    style={{ width: `${pPct}%` }}
-                  />
+                  </button>
                 </div>
 
-                <div className="mt-2 flex items-center justify-between text-[11px] tabular-nums text-slate-500">
-                  <span>
-                    {formatBytes(p.sentBytes)} of {formatBytes(p.fileSize)}
+                <div className="mt-2 flex min-w-0 items-center gap-2 text-sm">
+                  <span className="truncate font-medium text-slate-100">
+                    {state.selfName}
                   </span>
-                  <span>
-                    {p.sentBytes > 0 && now > p.startedAt
-                      ? formatRate(p.sentBytes, now - p.startedAt)
-                      : "—"}
-                    {etaOf(p) ? ` · ${etaOf(p)}` : ""}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
-
-          {state.receipt && !busy && (
-            <div className="rise-in mt-5 flex items-center justify-between gap-3 rounded-2xl border border-emerald-400/20 bg-emerald-400/[0.07] px-4 py-3">
-              <span className="flex min-w-0 items-center gap-3">
-                <span className="check-pop flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-400/15">
                   <svg
                     viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
-                    strokeWidth="3"
+                    strokeWidth="2"
                     strokeLinecap="round"
                     strokeLinejoin="round"
                     aria-hidden
-                    className="h-4 w-4 text-emerald-300"
+                    className="h-4 w-4 shrink-0 text-cyan-300"
                   >
-                    <path d="M20 6 9 17l-5-5" />
+                    <path d="M8 7h12m0 0-3-3m3 3-3 3M16 17H4m0 0 3 3m-3-3 3-3" />
                   </svg>
-                </span>
-                <span className="min-w-0">
-                  <span className="block truncate text-sm font-medium text-slate-100">
-                    {state.receipt.direction === "send" ? "Sent" : "Received"} “
-                    {state.receipt.fileName}”
+                  <span className="truncate font-medium text-slate-100">
+                    {spacePeer.name}
                   </span>
-                  <span className="block text-xs text-slate-500">
-                    {formatBytes(state.receipt.fileSize)}
-                    {state.receipt.peerName
-                      ? ` · ${
-                          state.receipt.direction === "send"
-                            ? `to ${state.receipt.peerName}`
-                            : `from ${state.receipt.peerName}`
-                        }`
-                      : ""}
-                  </span>
-                </span>
-              </span>
-              <button
-                type="button"
-                onClick={() => localEngine.dismissReceipt()}
-                aria-label="Dismiss"
-                className="shrink-0 rounded-full p-1.5 text-slate-500 transition-colors hover:bg-white/10 hover:text-slate-200"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden
-                  className="h-3.5 w-3.5"
-                >
-                  <path d="M18 6 6 18" />
-                  <path d="m6 6 12 12" />
-                </svg>
-              </button>
+                  {connecting && (
+                    <span className="shrink-0 rounded-full bg-amber-300/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                      Connecting
+                    </span>
+                  )}
+                </div>
+
+                {spaceProgress.length === 0 && !spaceWaiting && (
+                  <p className="mt-3 text-xs text-slate-500">
+                    Choose or drop up to 10 files to send to
+                    <span className="text-slate-300"> {spacePeer.name}</span>.
+                  </p>
+                )}
+
+                {spaceProgress.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => openPickerFor(spaceId)}
+                    disabled={sendDisabledFor(spaceId)}
+                    className="mt-3 flex h-10 w-full items-center justify-center gap-2 rounded-full bg-white/10 px-4 text-xs font-semibold text-slate-100 transition-colors hover:bg-white/20 disabled:opacity-40"
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden
+                      className="h-4 w-4 text-cyan-300"
+                    >
+                      <path d="M12 19V5m0 0-6 6m6-6 6 6" />
+                    </svg>
+                    Choose files
+                  </button>
+                )}
+
+                {spaceWaiting && (
+                  <div className="rise-in mt-4 flex items-center justify-between gap-3 rounded-2xl border border-amber-300/20 bg-amber-300/[0.06] px-4 py-3">
+                    <span className="flex min-w-0 items-center gap-2 text-xs text-amber-200">
+                      <span className="relative flex h-2 w-2 shrink-0">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-300 opacity-70" />
+                        <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-300" />
+                      </span>
+                      <span className="truncate">Waiting for {spacePeer.name} to accept…</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        localEngine.cancelSend(spaceId);
+                        setWaitingPeer(null);
+                      }}
+                      className="shrink-0 rounded-full border border-amber-300/30 px-3 py-1 text-[11px] font-semibold text-amber-200 transition-colors hover:bg-amber-300/10"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+
+                {spaceProgress.map((p) => {
+                  const pPct =
+                    p.fileSize > 0
+                      ? Math.min(100, Math.round((p.sentBytes / p.fileSize) * 100))
+                      : 0;
+                  return (
+                    <div key={p.fileName} className="rise-in mt-4 rounded-2xl border border-white/10 bg-white/[0.04] p-4">
+                      <div className="flex items-center justify-between gap-3 text-xs">
+                        <span className="flex min-w-0 items-center gap-1.5 text-slate-400">
+                          <svg
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              p.direction === "send" ? "text-violet-300" : "text-cyan-300"
+                            }`}
+                          >
+                            {p.direction === "send" ? (
+                              <path d="M12 19V5m0 0-6 6m6-6 6 6" />
+                            ) : (
+                              <path d="M12 5v14m0 0 6-6m-6 6-6-6" />
+                            )}
+                          </svg>
+                          <span className="truncate">
+                            {p.direction === "send" ? "Sending" : "Receiving"}
+                            {p.fileCount && p.fileCount > 1
+                              ? ` · file ${p.fileIndex}/${p.fileCount}`
+                              : ""}
+                          </span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-2">
+                          <span className="text-sm font-semibold tabular-nums text-cyan-300">
+                            {pPct}%
+                          </span>
+                          {p.direction === "send" && (
+                            <button
+                              type="button"
+                              onClick={() => localEngine.cancelSend(spaceId)}
+                              aria-label="Cancel transfer"
+                              className="rounded-full p-1.5 text-slate-500 transition-colors hover:bg-white/10 hover:text-red-300"
+                            >
+                              <svg
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden
+                                className="h-3.5 w-3.5"
+                              >
+                                <path d="M18 6 6 18" />
+                                <path d="m6 6 12 12" />
+                              </svg>
+                            </button>
+                          )}
+                        </span>
+                      </div>
+                      <p className="mt-1.5 truncate text-xs text-slate-500">“{p.fileName}”</p>
+
+                      <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-white/10">
+                        <div
+                          className="shimmer-bar relative h-full overflow-hidden rounded-full bg-gradient-to-r from-violet-400 via-indigo-400 to-cyan-300 shadow-[0_0_16px_rgba(165,180,252,0.55)] transition-[width] duration-200 ease-out"
+                          style={{ width: `${pPct}%` }}
+                        />
+                      </div>
+
+                      <div className="mt-2 flex items-center justify-between text-[11px] tabular-nums text-slate-500">
+                        <span>
+                          {formatBytes(p.sentBytes)} of {formatBytes(p.fileSize)}
+                        </span>
+                        <span>
+                          {p.direction === "send" && p.sentBytes > 0 && now > p.startedAt
+                            ? formatRate(p.sentBytes, now - p.startedAt)
+                            : "—"}
+                          {formatEta(p) ? ` · ${formatEta(p)}` : ""}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {spaceReceipt && (
+                  <div className="rise-in mt-4 flex items-center justify-between gap-3 rounded-2xl border border-emerald-400/20 bg-emerald-400/[0.07] px-4 py-3">
+                    <span className="flex min-w-0 items-center gap-3">
+                      <span className="check-pop flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-400/15">
+                        <svg
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="3"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden
+                          className="h-4 w-4 text-emerald-300"
+                        >
+                          <path d="M20 6 9 17l-5-5" />
+                        </svg>
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block truncate text-sm font-medium text-slate-100">
+                          {spaceReceipt.direction === "send" ? "Sent" : "Received"} “{
+                            spaceReceipt.fileName
+                          }”
+                        </span>
+                        <span className="block text-xs text-slate-500">
+                          {formatBytes(spaceReceipt.fileSize)}
+                        </span>
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => localEngine.dismissReceipt()}
+                      aria-label="Dismiss"
+                      className="shrink-0 rounded-full p-1.5 text-slate-500 transition-colors hover:bg-white/10 hover:text-slate-200"
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden
+                        className="h-3.5 w-3.5"
+                      >
+                        <path d="M18 6 6 18" />
+                        <path d="m6 6 12 12" />
+                      </svg>
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+            })}
             </div>
           )}
 
+          <button
+            type="button"
+            onClick={openDevices}
+            className={`flex h-10 w-full items-center justify-center gap-2 rounded-full bg-white/10 px-4 text-xs font-semibold text-slate-100 transition-colors hover:bg-white/20 ${
+              spaces.length > 0 ? "mt-5" : ""
+            }`}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden
+              className="h-4 w-4 text-cyan-300"
+            >
+              <path d="M12 5v14m-7-7h14" />
+            </svg>
+            Connect another device
+          </button>
+          {spaces.length === 0 && (
+            <p className="mt-2 text-center text-xs text-slate-500">
+              No device spaces yet — connect one and its card appears here.
+            </p>
+          )}
           {state.lastEvent && !busy && !state.receipt && (
             <p className="mt-5 text-center text-xs text-slate-400">{state.lastEvent}</p>
           )}
@@ -751,7 +920,6 @@ export default function LocalPage() {
           >
             Leave the room
           </button>
-        </div>
 
         <p className="mt-6 text-center text-xs text-slate-500">
           Both devices must be on the same Wi-Fi. Some office or school networks block
@@ -818,7 +986,10 @@ export default function LocalPage() {
                 </span>
               </div>
             )}
-            <div className="mt-6 grid grid-cols-2 gap-3">
+            <p className="mt-4 text-[11px] text-slate-500">
+              Accepting remembers this device — its next transfer starts without a prompt.
+            </p>
+            <div className="mt-4 grid grid-cols-2 gap-3">
               <button
                 type="button"
                 onClick={incoming.decline}

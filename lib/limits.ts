@@ -26,8 +26,13 @@ export const LOCAL_PEER_TTL_MS = 20 * 1000;
 export const LOCAL_STALE_DEVICE_MS = 10 * 60 * 1000;
 /** Undelivered signals are pruned after this long (recipient left). */
 export const LOCAL_SIGNAL_TTL_MS = 5 * 60 * 1000;
-/** Client heartbeat cadence — every 2s refreshes presence and drains signals. */
-export const LOCAL_SYNC_INTERVAL_MS = 2 * 1000;
+/**
+ * Client heartbeat cadence. One second keeps presence fresh and makes an
+ * offer land almost immediately, which is what makes connecting feel instant.
+ * The sync endpoint's rate limit is sized for several devices per IP at this
+ * cadence.
+ */
+export const LOCAL_SYNC_INTERVAL_MS = 1 * 1000;
 /** Signals queued for one recipient before further sends are rejected (429). */
 export const LOCAL_MAX_PENDING_SIGNALS_PER_PEER = 100;
 /** Max signals returned per sync drain — bounds one poll response. */
